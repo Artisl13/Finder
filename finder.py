@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """
 Обработка данных расчетов радиационной защиты (finder).
-Версия 2.0.7.
+Версия 2.0.11.
 Исправления:
-- Жесткая дискретизация на общую сетку (uniform/log).
-- Обратная интерполяция Y->X через pc[::-1], vs[::-1].
-- Отключен autoscale на графике, фиксированные лимиты.
-- Отрисовка 1000 кривых через NaN-разделители (быстро).
+- Устранено переопределение метода tk.Tk.grid_size (переименовано в grid_size_var).
+- Исправлены предупреждения Pylance об импортах Matplotlib (Figure, Rectangle, NavigationToolbar2Tk).
+- Добавлена безопасная проверка на None для stage3_x_grid.
+- Оптимизирована частота вызова progress_callback на Этапе 3.
+- НОВОЕ: добавлена опция "Отображать график" (по умолчанию отключена) на Этапах 2 и 4.
 """
 import os
 import sys
@@ -18,7 +19,9 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import numpy as np
 import matplotlib.pyplot as plt
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+from matplotlib.figure import Figure
+from matplotlib.patches import Rectangle
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk  # type: ignore
 
 plt.rcParams['font.family'] = 'Segoe UI'
 plt.rcParams['font.sans-serif'] = ['Segoe UI', 'Arial', 'DejaVu Sans']
@@ -91,8 +94,8 @@ def load_data(filepath, n_cols):
             continue
         if '//' in line:
             line = line.split('//')[0].strip()
-            if not line:
-                continue
+        if not line:
+            continue
         parts = line.split()
         parts = [p.replace(',', '.') for p in parts]
         try:
@@ -121,13 +124,14 @@ def load_stage1_file(filepath, progress_callback=None):
     y_data = []
     line_count = 0
     GIL_RELEASE_INTERVAL = 10000
+    PROGRESS_CALLBACK_INTERVAL = 50000  # Вызываем callback реже для ускорения
     with open(filepath, 'r', encoding='utf-8') as f:
         for line in f:
             line_count += 1
             if line_count % GIL_RELEASE_INTERVAL == 0:
                 time.sleep(0)
-                if progress_callback:
-                    progress_callback(line_count, current_dir)
+            if progress_callback and line_count % PROGRESS_CALLBACK_INTERVAL == 0:
+                progress_callback(line_count, current_dir)
             line = line.strip()
             if line.startswith('# DIR:'):
                 if current_dir and x_data:
@@ -227,7 +231,7 @@ def compute_trim_stats(values, k):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Обработка данных радиационной защиты (v2.0.7)")
+        self.title("Обработка данных радиационной защиты (v2.0.11)")
         self.geometry("1300x950")
 
         self.settings = load_settings()
@@ -240,16 +244,20 @@ class App(tk.Tk):
         self.step_y = tk.StringVar(value=self.settings.get("step_y", "1"))
         self.log_x = tk.BooleanVar(value=self.settings.get("log_x", False))
         self.log_y = tk.BooleanVar(value=self.settings.get("log_y", False))
-
         self.grid_type = tk.StringVar(value=self.settings.get("grid_type", "uniform"))
-        self.grid_size = tk.StringVar(value=self.settings.get("grid_size", "1000"))
+
+        # ИСПРАВЛЕНИЕ: переименовано, чтобы не конфликтовать с методом tk.Tk.grid_size
+        self.grid_size_var = tk.StringVar(value=self.settings.get("grid_size", "1000"))
+
+        # НОВОЕ: управление отображением графиков (по умолчанию выключено)
+        self.stage2_show_plot = tk.BooleanVar(value=self.settings.get("stage2_show_plot", False))
+        self.stage4_show_plot = tk.BooleanVar(value=self.settings.get("stage4_show_plot", False))
 
         self.func_names = []
         self.display_names = []
         self.dirs = []
         self.raw_curves = {}
 
-        # Этап 2
         self.stage2_curves = {}
         self.stage2_clipped_curves = {}
         self.stage2_x_min_global = 0.0
@@ -259,14 +267,12 @@ class App(tk.Tk):
         self._rubber_band_rect = None
         self._rubber_band_start = None
 
-        # Этап 3
         self.stage3_adapted_curves = {}
         self.stage3_stat_x = None
         self.stage3_stat_y = None
         self.stage3_x_grid = None
         self.stage3_y_grid = None
 
-        # Этап 4
         self.stage4_show_raw = tk.BooleanVar(value=True)
         self.stage4_show_stat_x = tk.BooleanVar(value=True)
         self.stage4_show_stat_y = tk.BooleanVar(value=True)
@@ -323,6 +329,7 @@ class App(tk.Tk):
                                        values=["DF71.dat", "DF71Kz_pop1.dat"],
                                        state="readonly", width=30)
         self.file_combo.grid(row=1, column=1, sticky=tk.W, padx=5, pady=5)
+
         ttk.Button(top, text="Сканировать заголовки",
                    command=self._scan_headers).grid(row=1, column=4, padx=5)
 
@@ -452,12 +459,10 @@ class App(tk.Tk):
                 vs, pc = transform_array(prob, values)
                 self.raw_curves[d] = (vs, pc)
                 self.after(0, self._set_progress_value, i + 1)
-
             if not self.raw_curves:
                 self.after(0, messagebox.showwarning, "Внимание", "Не удалось загрузить данные.")
                 self.after(0, self._processing_finished)
                 return
-
             out_path = os.path.join(BASE_DIR, f"{fname}.dat")
             with open(out_path, 'w', encoding='utf-8') as f:
                 f.write(f"# FUNCTIONAL: {fname}\n")
@@ -466,7 +471,6 @@ class App(tk.Tk):
                     f.write(f"# DIR: {dir_name}\n")
                     for xi, yi in zip(x, y):
                         f.write(f"{xi:.10g} {yi:.10g}\n")
-
             self.raw_curves.clear()
             self.after(0, self._processing_finished, out_path)
         except Exception as e:
@@ -502,10 +506,16 @@ class App(tk.Tk):
         self.stage2_file = tk.StringVar()
         ttk.Entry(top, textvariable=self.stage2_file, width=60).grid(row=0, column=1, padx=5)
         ttk.Button(top, text="Обзор...", command=self._stage2_choose_file).grid(row=0, column=2, padx=5)
+
         tk.Button(top, text="ЗАГРУЗИТЬ И ПОКАЗАТЬ ГРАНИЦЫ",
                   command=self._stage2_load_and_show,
                   bg="#d4edda", relief="raised",
                   font=("Segoe UI", 9, "bold")).grid(row=0, column=3, padx=10)
+
+        # НОВОЕ: чекбокс отображения графика
+        ttk.Checkbutton(top, text="Отображать график",
+                        variable=self.stage2_show_plot,
+                        command=self._stage2_toggle_plot).grid(row=0, column=4, padx=10)
 
         bounds_frame = ttk.LabelFrame(self.tab2, text="Границы прямоугольника обрезки")
         bounds_frame.pack(fill=tk.X, padx=5, pady=5)
@@ -536,10 +546,12 @@ class App(tk.Tk):
                                            foreground="blue")
         self.lbl_stage2_status.pack(fill=tk.X, padx=5, pady=2)
 
-        self.fig2 = plt.Figure(figsize=(11, 5), dpi=100)
+        # ИСПРАВЛЕНИЕ: используем plt.figure вместо plt.Figure
+        self.fig2 = plt.figure(figsize=(11, 5), dpi=100)
         self.ax2 = self.fig2.add_subplot(111)
         self.canvas2 = FigureCanvasTkAgg(self.fig2, master=self.tab2)
         self.canvas2.get_tk_widget().pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+
         toolbar2 = NavigationToolbar2Tk(self.canvas2, self.canvas2.get_tk_widget())
         toolbar2.update()
 
@@ -554,6 +566,10 @@ class App(tk.Tk):
         self.ax2.set_xticks([])
         self.ax2.set_yticks([])
         self.canvas2.draw()
+
+        # НОВОЕ: применить начальное состояние видимости графика
+        if not self.stage2_show_plot.get():
+            self.canvas2.get_tk_widget().pack_forget()
 
         info = ttk.LabelFrame(self.tab2, text="Подсказка")
         info.pack(fill=tk.X, padx=5, pady=5)
@@ -571,6 +587,15 @@ class App(tk.Tk):
             filetypes=[("DAT files", "*.dat"), ("All files", "*.*")])
         if path:
             self.stage2_file.set(path)
+
+    def _stage2_toggle_plot(self):
+        """Показать/скрыть область графика на Этапе 2."""
+        if self.stage2_show_plot.get():
+            self.canvas2.get_tk_widget().pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+            self.canvas2.draw()
+        else:
+            self.canvas2.get_tk_widget().pack_forget()
+        self._sync_settings()
 
     def _stage2_load_and_show(self):
         path = self.stage2_file.get().strip()
@@ -601,6 +626,7 @@ class App(tk.Tk):
         if not x_mins:
             messagebox.showerror("Ошибка", "Все кривые пустые.")
             return
+
         self.stage2_x_min_global = float(min(x_mins))
         self.stage2_x_max_global = float(max(x_maxs))
         self.stage2_y_min_global = float(min(y_mins))
@@ -612,6 +638,7 @@ class App(tk.Tk):
         self.stage2_y_top.set(f"{self.stage2_y_max_global:.6g}")
 
         self._stage2_draw_bounds()
+
         self.lbl_stage2_status.config(
             text=f"Загружено кривых: {len(self.stage2_curves)}. "
                  f"Глобальные границы: X[{self.stage2_x_min_global:.3g}, {self.stage2_x_max_global:.3g}], "
@@ -671,9 +698,10 @@ class App(tk.Tk):
                 pass
         w = x1 - x0
         h = y1 - y0
+        # ИСПРАВЛЕНИЕ: используем импортированный Rectangle вместо plt.Rectangle
         self._rubber_band_rect = self.ax2.add_patch(
-            plt.Rectangle((x0, y0), w, h, linewidth=1.5,
-                          edgecolor='magenta', facecolor='none', linestyle='-'))
+            Rectangle((x0, y0), w, h, linewidth=1.5,
+                      edgecolor='magenta', facecolor='none', linestyle='-'))
         self.canvas2.draw_idle()
 
     def _stage2_on_release(self, event):
@@ -728,7 +756,6 @@ class App(tk.Tk):
             clipped[name] = (x_new, y_new)
 
         self.stage2_clipped_curves = clipped
-
         if not clipped:
             messagebox.showwarning("Внимание",
                                    "Ни одна точка не попала в заданный прямоугольник. "
@@ -751,7 +778,6 @@ class App(tk.Tk):
 
         self.stage3_file.set(out_path)
         self.stage4_file.set(out_path)
-
         self.lbl_stage2_status.config(
             text=f"Обрезка выполнена. Кривых: {len(clipped)}. Сохранено: {os.path.basename(out_path)}",
             foreground="green")
@@ -784,7 +810,8 @@ class App(tk.Tk):
         self.grid_type_combo.grid(row=2, column=1, sticky=tk.W, padx=5)
 
         ttk.Label(top, text="Размер сетки (точек):").grid(row=3, column=0, sticky=tk.W, pady=5)
-        ttk.Entry(top, textvariable=self.grid_size, width=10).grid(row=3, column=1, sticky=tk.W, padx=5)
+        # ИСПРАВЛЕНИЕ: используем grid_size_var
+        ttk.Entry(top, textvariable=self.grid_size_var, width=10).grid(row=3, column=1, sticky=tk.W, padx=5)
 
         self.progress3 = ttk.Progressbar(top, mode='determinate', length=400)
         self.progress3.grid(row=5, column=0, columnspan=3, sticky=tk.W + tk.E, pady=5, padx=5)
@@ -804,6 +831,7 @@ class App(tk.Tk):
         self.lbl_stat_x_status = ttk.Label(self.tab3, text="Статистика по X: не рассчитана",
                                            foreground="gray")
         self.lbl_stat_x_status.pack(fill=tk.X, padx=5)
+
         self.lbl_stat_y_status = ttk.Label(self.tab3, text="Статистика по Y: не рассчитана",
                                            foreground="gray")
         self.lbl_stat_y_status.pack(fill=tk.X, padx=5)
@@ -856,7 +884,8 @@ class App(tk.Tk):
             messagebox.showerror("Ошибка", "Коэффициент отсева должен быть числом от 0 до 1.")
             return
         try:
-            grid_size = int(self.grid_size.get().strip())
+            # ИСПРАВЛЕНИЕ: используем grid_size_var
+            grid_size = int(self.grid_size_var.get().strip())
             if grid_size < 2:
                 raise ValueError
         except ValueError:
@@ -871,6 +900,7 @@ class App(tk.Tk):
         self.progress3['value'] = 0
         self.lbl_stage3_status.config(text="Запуск адаптации...", foreground="orange")
         self._stage3_log("Запуск адаптации и расчёта статистик...")
+
         thread = threading.Thread(target=self._stage3_worker,
                                   args=(filepath, k, grid_size, grid_type),
                                   daemon=True)
@@ -895,13 +925,10 @@ class App(tk.Tk):
             keys = sorted(curves.keys())
             N = len(keys)
 
-            # --- 1. Абсолютные границы из самого clipped.dat ---
             x_min_global = min(curves[d][0].min() for d in keys if curves[d][0].size > 0)
             x_max_global = max(curves[d][0].max() for d in keys if curves[d][0].size > 0)
-
             self._stage3_log(f"Абсолютные границы X: [{x_min_global:.4g}, {x_max_global:.4g}]")
 
-            # --- 2. Сетка X (жесткая дискретизация) ---
             if grid_type == "log":
                 if x_min_global <= 0:
                     self.after(0, messagebox.showerror, "Ошибка",
@@ -917,23 +944,20 @@ class App(tk.Tk):
             self._stage3_log(f"Сетка X ({grid_type}): {grid_size} точек, "
                              f"[{x_grid[0]:.4g}, {x_grid[-1]:.4g}]")
 
-            # --- 3. Интерполяция всех кривых на общую X-сетку ---
             self._stage3_log("Интерполяция кривых на общую сетку X...")
             adapted = {}
             y_matrix = np.zeros((N, x_grid.size))
             for i, d in enumerate(keys):
                 vs, pc = curves[d]
-                # Интерполяция с экстраполяцией крайними значениями
                 y_interp = np.interp(x_grid, vs, pc, left=pc[0], right=pc[-1])
-                # Сохраняем именно узлы сетки, а не исходные точки
                 adapted[d] = (x_grid.copy(), y_interp)
                 y_matrix[i, :] = y_interp
                 if (i + 1) % max(1, N // 20) == 0 or i == N - 1:
                     self.after(0, self._stage3_update_progress, i + 1, N)
+
             self.stage3_adapted_curves = adapted
             self._stage3_log(f"Адаптация выполнена: {N} кривых на {x_grid.size} узлах")
 
-            # --- 4. Сохранение модифицированного архива ---
             base = os.path.splitext(os.path.basename(filepath))[0]
             adapted_path = os.path.join(BASE_DIR, f"{base}_adapted.dat")
             save_curves_to_dat(adapted_path, adapted,
@@ -943,7 +967,6 @@ class App(tk.Tk):
                                              f"# CURVES_COUNT: {len(adapted)}"])
             self._stage3_log(f"Модифицированный архив: {adapted_path}")
 
-            # --- 5. Статистика X → Y ---
             self._stage3_log("Расчёт статистики X → Y...")
             y_min = np.full(x_grid.size, np.nan)
             y_min_trim = np.full(x_grid.size, np.nan)
@@ -960,6 +983,7 @@ class App(tk.Tk):
                 y_max[j] = v_max
                 if (j + 1) % max(1, x_grid.size // 20) == 0 or j == x_grid.size - 1:
                     self.after(0, self._stage3_update_progress, j + 1, x_grid.size)
+
             stat_x = (x_grid, y_min, y_min_trim, y_mean_trim, y_max_trim, y_max)
             self.stage3_stat_x = stat_x
             out_x = os.path.join(BASE_DIR, f"{base}_mean_X.csv")
@@ -967,26 +991,18 @@ class App(tk.Tk):
                                 ['y_min', 'y_min_trim', 'y_mean_trim', 'y_max_trim', 'y_max'])
             self._stage3_log(f"Статистика X→Y: {out_x}")
 
-            # --- 6. Сетка Y и статистика Y → X ---
             self._stage3_log("Расчёт статистики Y → X...")
-            
-            # Границы Y по всем адаптированным кривым
             y_min_global = min(curves[d][1].min() for d in keys if curves[d][1].size > 0)
             y_max_global = max(curves[d][1].max() for d in keys if curves[d][1].size > 0)
-            
-            # Жесткая равномерная сетка Y
             y_grid = np.linspace(y_min_global, y_max_global, grid_size)
             self.stage3_y_grid = y_grid
             self._stage3_log(f"Сетка Y (uniform): {grid_size} точек, "
                              f"[{y_grid[0]:.4g}, {y_grid[-1]:.4g}]")
 
-            # Инверсная интерполяция: pc убывает, поэтому переворачиваем
             x_matrix = np.zeros((N, y_grid.size))
             for i, d in enumerate(keys):
                 vs_a, pc_a = adapted[d]
-                # pc_a убывает, vs_a возрастает
-                # Для np.interp нужно, чтобы xp возрастал: pc_a[::-1]
-                x_matrix[i, :] = np.interp(y_grid, pc_a[::-1], vs_a[::-1], 
+                x_matrix[i, :] = np.interp(y_grid, pc_a[::-1], vs_a[::-1],
                                            left=vs_a[-1], right=vs_a[0])
 
             x_min = np.full(y_grid.size, np.nan)
@@ -1004,6 +1020,7 @@ class App(tk.Tk):
                 x_max[j] = v_max
                 if (j + 1) % max(1, y_grid.size // 20) == 0 or j == y_grid.size - 1:
                     self.after(0, self._stage3_update_progress, j + 1, y_grid.size)
+
             stat_y = (y_grid, x_min, x_min_trim, x_mean_trim, x_max_trim, x_max)
             self.stage3_stat_y = stat_y
             out_y = os.path.join(BASE_DIR, f"{base}_mean_Y.csv")
@@ -1035,9 +1052,12 @@ class App(tk.Tk):
         if success:
             self.lbl_stat_x_status.config(text="Статистика по X: готова", foreground="green")
             self.lbl_stat_y_status.config(text="Статистика по Y: готова", foreground="green")
+
+            # ИСПРАВЛЕНИЕ: безопасная проверка на None
+            grid_size_text = str(self.stage3_x_grid.size) if self.stage3_x_grid is not None else "?"
             self.lbl_stage3_status.config(
                 text=f"Адаптация завершена. Кривых: {len(self.stage3_adapted_curves)}. "
-                     f"Сетка: {self.stage3_x_grid.size} точек.",
+                     f"Сетка: {grid_size_text} точек.",
                 foreground="green")
             self.status.set("Этап 3 завершён. Переходите к Этапу 4 (визуализация).")
             self._stage3_log("Готово.")
@@ -1064,6 +1084,7 @@ class App(tk.Tk):
         self.stage4_file = tk.StringVar()
         ttk.Entry(top, textvariable=self.stage4_file, width=60).grid(row=0, column=1, padx=5)
         ttk.Button(top, text="Обзор...", command=self._stage4_choose_file).grid(row=0, column=2, padx=5)
+
         tk.Button(top, text="ЗАГРУЗИТЬ",
                   command=self._stage4_load,
                   bg="#d4edda", relief="raised",
@@ -1087,6 +1108,11 @@ class App(tk.Tk):
                         variable=self.log_y,
                         command=self._stage4_apply_log).pack(side=tk.LEFT, padx=10)
 
+        # НОВОЕ: чекбокс отображения графика
+        ttk.Checkbutton(chk_frame, text="Отображать график",
+                        variable=self.stage4_show_plot,
+                        command=self._stage4_toggle_plot).pack(side=tk.LEFT, padx=10)
+
         self.lbl_stage4_status = ttk.Label(self.tab4,
                                            text="Статус: выберите файл и нажмите 'Загрузить'",
                                            foreground="blue")
@@ -1094,26 +1120,33 @@ class App(tk.Tk):
 
         points_frame = ttk.LabelFrame(self.tab4, text="Точки среза (клик по графику или ручной ввод)")
         points_frame.pack(fill=tk.X, padx=5, pady=5)
+
         ttk.Label(points_frame, text="X:").grid(row=0, column=0, padx=5, pady=2)
         self.x_entry = ttk.Entry(points_frame, width=15)
         self.x_entry.grid(row=0, column=1, padx=5, pady=2)
+
         ttk.Label(points_frame, text="Y:").grid(row=0, column=2, padx=5, pady=2)
         self.y_entry = ttk.Entry(points_frame, width=15)
         self.y_entry.grid(row=0, column=3, padx=5, pady=2)
+
         ttk.Button(points_frame, text="Добавить", command=self._add_point).grid(row=0, column=4, padx=5)
         ttk.Button(points_frame, text="Удалить выбранную",
                    command=self._remove_point).grid(row=0, column=5, padx=5)
         ttk.Button(points_frame, text="Очистить все",
                    command=self._clear_points).grid(row=0, column=6, padx=5)
+
         self.points_listbox = tk.Listbox(points_frame, height=4, width=60)
         self.points_listbox.grid(row=1, column=0, columnspan=4, padx=5, pady=2, sticky=tk.W)
 
-        self.fig4 = plt.Figure(figsize=(11, 6), dpi=100)
+        # ИСПРАВЛЕНИЕ: используем plt.figure вместо plt.Figure
+        self.fig4 = plt.figure(figsize=(11, 6), dpi=100)
         self.ax4 = self.fig4.add_subplot(111)
         self.canvas4 = FigureCanvasTkAgg(self.fig4, master=self.tab4)
         self.canvas4.get_tk_widget().pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+
         toolbar4 = NavigationToolbar2Tk(self.canvas4, self.canvas4.get_tk_widget())
         toolbar4.update()
+
         self.canvas4.mpl_connect('button_press_event', self._stage4_on_canvas_click)
 
         self.ax4.text(0.5, 0.5, "Этап 4: Загрузите адаптированные данные",
@@ -1121,6 +1154,10 @@ class App(tk.Tk):
         self.ax4.set_xticks([])
         self.ax4.set_yticks([])
         self.canvas4.draw()
+
+        # НОВОЕ: применить начальное состояние видимости графика
+        if not self.stage4_show_plot.get():
+            self.canvas4.get_tk_widget().pack_forget()
 
         info = ttk.LabelFrame(self.tab4, text="Подсказка")
         info.pack(fill=tk.X, padx=5, pady=5)
@@ -1139,31 +1176,36 @@ class App(tk.Tk):
         if path:
             self.stage4_file.set(path)
 
+    def _stage4_toggle_plot(self):
+        """Показать/скрыть область графика на Этапе 4."""
+        if self.stage4_show_plot.get():
+            self.canvas4.get_tk_widget().pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+            self.canvas4.draw()
+        else:
+            self.canvas4.get_tk_widget().pack_forget()
+        self._sync_settings()
+
     def _stage4_load(self):
         path = self.stage4_file.get().strip()
         if not path or not os.path.isfile(path):
             messagebox.showerror("Ошибка", "Укажите корректный _adapted.dat файл.")
             return
-
         full_base = os.path.splitext(os.path.basename(path))[0]
         if full_base.endswith("_adapted"):
             original_base = full_base[:-8]
         else:
             original_base = full_base
-
         dir_of_dat = os.path.dirname(path)
         stat_x_path = os.path.join(dir_of_dat, f"{original_base}_mean_X.csv")
         stat_y_path = os.path.join(dir_of_dat, f"{original_base}_mean_Y.csv")
         has_stat_x = os.path.isfile(stat_x_path)
         has_stat_y = os.path.isfile(stat_y_path)
-
         if not has_stat_x and not has_stat_y:
             messagebox.showerror("Ошибка",
                                  f"Не найдены файлы статистик для базы '{original_base}'.\n"
                                  f"Искали:\n{stat_x_path}\n{stat_y_path}\n\n"
                                  f"Сначала выполните Этап 3 для этого файла.")
             return
-
         try:
             self.lbl_stage4_status.config(text="Загрузка данных...", foreground="orange")
             self.update_idletasks()
@@ -1190,17 +1232,12 @@ class App(tk.Tk):
             self.lbl_stage4_status.config(text=f"Ошибка: {e}", foreground="red")
 
     def _stage4_redraw(self):
-        """Перерисовка графика Этапа 4.
-        ИСПРАВЛЕНИЕ: отключён autoscale, убраны лишние вызовы tight_layout/draw_idle.
-        Исходные кривые рисуются через ОДИН вызов plot с NaN-разделителями.
-        """
         if not self.stage3_adapted_curves:
             return
         self.ax4.clear()
         handles = []
         labels = []
 
-        # Исходные (адаптированные) кривые — ОДИН вызов plot через NaN-разделители
         if self.stage4_show_raw.get():
             all_x = []
             all_y = []
@@ -1208,10 +1245,8 @@ class App(tk.Tk):
                 vs, pc = self.stage3_adapted_curves[d]
                 all_x.extend(vs.tolist())
                 all_y.extend(pc.tolist())
-                # NaN-разделитель между кривыми
                 all_x.append(np.nan)
                 all_y.append(np.nan)
-            # Убираем trailing NaN
             while all_x and np.isnan(all_x[-1]):
                 all_x.pop()
                 all_y.pop()
@@ -1222,7 +1257,6 @@ class App(tk.Tk):
             handles.append(dummy)
             labels.append('Исходные (адаптированные) кривые')
 
-        # Срезы по X
         if self.stage4_show_stat_x.get() and self.stage3_stat_x is not None:
             grid_x, y_min, y_min_trim, y_mean, y_max_trim, y_max = self.stage3_stat_x
             l1, = self.ax4.plot(grid_x, y_max, color='red', linewidth=2.0)
@@ -1237,7 +1271,6 @@ class App(tk.Tk):
             labels.extend(['X→Y: Max', 'X→Y: Min', 'X→Y: Max−trim',
                            'X→Y: Min+trim', 'X→Y: Mean'])
 
-        # Срезы по Y
         if self.stage4_show_stat_y.get() and self.stage3_stat_y is not None:
             grid_y, x_min, x_min_trim, x_mean, x_max_trim, x_max = self.stage3_stat_y
             l6, = self.ax4.plot(x_max, grid_y, color='red', linewidth=1.5,
@@ -1260,8 +1293,7 @@ class App(tk.Tk):
         self.ax4.grid(True, which='both', ls=':', alpha=0.5)
         if handles:
             self.ax4.legend(handles=handles, labels=labels, fontsize='small', loc='best')
-        
-        # ИСПРАВЛЕНИЕ: отключаем autoscale и явно задаём лимиты
+
         self.ax4.autoscale(enable=False)
         if self.stage3_adapted_curves:
             all_x_vals = []
@@ -1273,17 +1305,16 @@ class App(tk.Tk):
                 self.ax4.set_xlim(min(all_x_vals), max(all_x_vals))
             if all_y_vals:
                 self.ax4.set_ylim(min(all_y_vals), max(all_y_vals))
-        
+
         self.fig4.tight_layout()
         self._stage4_apply_log()
         self._stage4_plot_slice_points()
-        self.canvas4.draw()  # Один вызов draw() вместо draw_idle()
+        self.canvas4.draw()
 
     def _stage4_apply_log(self):
         try:
             self.ax4.set_xscale('log' if self.log_x.get() else 'linear')
             self.ax4.set_yscale('log' if self.log_y.get() else 'linear')
-            # Убираем tight_layout и draw_idle — они вызываются один раз в _stage4_redraw
         except Exception:
             pass
 
@@ -1340,13 +1371,13 @@ class App(tk.Tk):
                 pass
         self._slice_point_artists.clear()
         if not self.slice_points:
-            self.canvas4.draw()  # draw() вместо draw_idle()
+            self.canvas4.draw()
             return
         sx = [p[0] for p in self.slice_points]
         sy = [p[1] for p in self.slice_points]
         marker = self.ax4.scatter(sx, sy, color='red', s=60, marker='x', zorder=5)
         self._slice_point_artists.append(marker)
-        self.canvas4.draw()  # draw() вместо draw_idle()
+        self.canvas4.draw()
 
     # =========================================================
     # ЭТАП 5 — Сохранение среза
@@ -1480,7 +1511,6 @@ class App(tk.Tk):
             x_values = []
             for d in keys:
                 vs, pc = self.stage3_adapted_curves[d]
-                # pc убывает, vs возрастает. Переворачиваем для np.interp.
                 x_val = float(np.interp(y_given, pc[::-1], vs[::-1], left=vs[-1], right=vs[0]))
                 x_values.append(x_val)
             v_min, v_min_trim, v_mean_trim, v_max_trim, v_max = compute_trim_stats(x_values, k)
@@ -1509,7 +1539,11 @@ class App(tk.Tk):
             "log_x": self.log_x.get(),
             "log_y": self.log_y.get(),
             "grid_type": self.grid_type.get(),
-            "grid_size": self.grid_size.get(),
+            # ИСПРАВЛЕНИЕ: используем grid_size_var
+            "grid_size": self.grid_size_var.get(),
+            # НОВОЕ: состояние чекбоксов отображения графиков
+            "stage2_show_plot": self.stage2_show_plot.get(),
+            "stage4_show_plot": self.stage4_show_plot.get(),
         })
         save_settings(self.settings)
 
